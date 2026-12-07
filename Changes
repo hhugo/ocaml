@@ -142,6 +142,11 @@ Working version
    comparison.
   (Florian Angeletti, review by Stefan Muenzel)
 
+- #NNNNN: Env: do not search the environment when looking up a persistent
+  module by identifier. This speeds up compilation by a few percent for
+  files that open many modules.
+  (Hugo Heuzard)
+
 ### Build system:
 
 - #10837: Build native-code compilers on FreeBSD/powerpc64le and

@@ -865,11 +865,12 @@ let get_current_unit = Current_unit.get
 let get_current_unit_name = Current_unit.Name.get
 
 let find_same_module id tbl =
-  match IdTbl.find_same id tbl with
-  | x -> x
-  | exception Not_found
-    when Ident.persistent id && not (Current_unit.Name.is_ident id) ->
-      Mod_persistent
+  (* A persistent identifier can only be bound to [Mod_persistent]
+     (see [add_persistent_structure]): there is no need to search the
+     table, which would go through all the opened modules. *)
+  if Ident.persistent id && not (Current_unit.Name.is_ident id)
+  then Mod_persistent
+  else IdTbl.find_same id tbl
 
 let find_name_module ~mark name tbl =
   match IdTbl.find_name wrap_module ~mark name tbl with
