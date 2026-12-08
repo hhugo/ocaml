@@ -2275,7 +2275,10 @@ let rec occur_rec env visited allow_recursive parents ty0 ty =
   if not_marked_node visited ty then begin
     if eq_type ty ty0 then raise Occur;
     begin match get_desc ty with
-      Tconstr(p, _tl, _abbrev) ->
+      Tconstr(_, [], _) when not allow_recursive ->
+        (* No subterm to visit, and [ty] cannot be one of its parents. *)
+        ()
+    | Tconstr(p, _tl, _abbrev) ->
         if allow_recursive && is_contractive env p then () else
         begin try
           if TypeSet.mem ty parents then raise Occur;
@@ -2304,9 +2307,18 @@ let type_changed = ref false (* trace possible changes to the studied type *)
 
 let merge r b = if b then r := true
 
+(* Whether [occur_rec] has nothing to check on [ty]: it would not go below
+   [ty], nor look it up in the environment. *)
+let occur_is_trivial allow_recursive ty =
+  match get_desc ty with
+  | Tvar _ | Tunivar _ | Tnil | Tobject _ | Tvariant _ -> true
+  | Tconstr(_, [], _) -> not allow_recursive
+  | _ -> false
+
 let occur uenv ty0 ty =
   let env = get_env uenv in
   let allow_recursive = allow_recursive_equations uenv in
+  if occur_is_trivial allow_recursive ty then () else
   let old = !type_changed in
   try
     while
