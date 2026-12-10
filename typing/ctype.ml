@@ -1399,151 +1399,153 @@ let compute_new_closed us us' id_map ty =
 
 (* partial: we may not wish to copy the non generic types
    before we call type_pat *)
-let rec copy ?partial ?keep_names ?scope ?(unscoped = empty_unscoped_mapping)
+let copy ?partial ?keep_names ?scope ?(unscoped = empty_unscoped_mapping)
     copy_scope ty =
-  let copy' unscoped =
-      copy ?partial ?keep_names ?scope ~unscoped copy_scope in
-  let copy = copy' unscoped in
-  match get_desc ty with
-    Tsubst (ty, _) -> ty
-  | desc ->
-    let level = get_level ty in
-    if level <> generic_level && partial = None && unscoped.closed ty then ty
-    else
-    (* We only forget types that are non generic and do not contain
-       free univars *)
-    let forget =
-      if level = generic_level then generic_level else
-      match partial with
-        None -> generic_level
-      | Some (free_univars, keep) ->
-          if not (is_Tpoly ty) && TypeSet.is_empty (free_univars ty)
-              && unscoped.closed ty
-          then if keep then level else !current_level
-          else generic_level
-    in
-    if forget <> generic_level then newty2 ~level:forget (Tvar None) else
-    let ty_scope =
-      match scope with
-      | None -> get_scope ty
-      | Some scope -> Int.max scope (get_scope ty)
-    in
-    let ty_expand = get_abbrev ty in
-    let t = newstub ~scope:ty_scope in
-    For_copy.redirect_desc copy_scope ty (Tsubst (t, None));
-    let desc' =
-      match desc with
-      | Tconstr (p, tl, _) ->
-          let p = Path.subst unscoped.map p in
-          let abbrevs = proper_abbrevs tl !abbreviations in
-          begin match find_repr p !abbrevs with
-            Some ty when not (eq_type ty t) ->
-              Tlink ty
-          | _ ->
-          (*
-             One must allocate a new reference, so that abbrevia-
-             tions belonging to different branches of a type are
-             independent.
-             Moreover, a reference containing a [Mcons] must be
-             shared, so that the memorized expansion of an abbrevi-
-             ation can be released by changing the content of just
-             one reference.
-          *)
-              Tconstr (p, List.map copy tl,
-                       ref (match !(!abbreviations) with
-                              Mcons _ -> Mlink !abbreviations
-                            | abbrev  -> abbrev))
-          end
-      | Tvariant row ->
-          let more = row_more row in
-          let mored = get_desc more in
-          (* We must substitute in a subtle way *)
-          (* Tsubst takes a tuple containing the row var and the variant *)
-          begin match mored with
-            Tsubst (_, Some ty2) ->
-              (* This variant type has been already copied *)
-              (* Change the stub to avoid Tlink in the new type *)
-              For_copy.redirect_desc copy_scope ty (Tsubst (ty2, None));
-              Tlink ty2
-          | _ ->
-              (* If the row variable is not generic, we must keep it *)
-              let keep = get_level more <> generic_level && partial = None in
-              let more' =
-                match mored with
-                  Tsubst (ty, None) -> ty
-                  (* TODO: is this case possible?
-                     possibly an interaction with (copy more) below? *)
-                | Tconstr _ | Tnil ->
-                    copy more
-                | Tvar _ | Tunivar _ ->
-                    if keep then more else newty mored
-                |  _ -> assert false
-              in
-              let row =
-                match get_desc more' with (* PR#6163 *)
-                  Tconstr (x,_,_) when not (is_fixed row) ->
-                    let Row {fields; more; closed; name} = row_repr row in
-                    create_row ~fields ~more ~closed ~name
-                      ~fixed:(Some (Reified x))
-                | _ -> row
-              in
-              (* Open row if partial for pattern and contains Reither *)
-              let more', row =
-                match partial with
-                  Some (free_univars, false) ->
-                    let not_reither (_, f) =
-                      match row_field_repr f with
-                        Reither _ -> false
-                      | _ -> true
-                    in
-                    let fields = row_fields row in
-                    if row_closed row && not (is_fixed row)
-                    && TypeSet.is_empty (free_univars ty)
-                    && not (List.for_all not_reither fields) then
-                      let more' = newvar () in
-                      (more',
-                       create_row ~fields:(List.filter not_reither fields)
-                         ~more:more' ~closed:false ~fixed:None ~name:None)
-                    else (more', row)
-                | _ -> (more', row)
-              in
-              (* Register new type first for recursion *)
-              For_copy.redirect_desc copy_scope more
-                (Tsubst(more', Some t));
-              (* Return a new copy *)
-              let row = subst_row_name_path unscoped.map row in
-              Tvariant (copy_row copy true row keep more')
-          end
-      | Tobject (ty1, _) when partial <> None ->
-          Tobject (copy ty1, ref None)
-      | Tobject (ty, {contents = Some (p, tl)}) ->
-          let p = Path.subst unscoped.map p in
-          Tobject (copy ty, ref (Some (p, List.map copy tl)))
-      | Tfunctor (lbl, us, pack, ty) ->
-          let pack' = map_pack (Path.subst unscoped.map) copy pack in
-          let us' = Ident.Unscoped.refresh us in
-          let ty' =
-            copy' (compute_new_closed us us' unscoped.map ty) ty
-          in
-          Tfunctor(lbl, us', pack', ty')
-      | Tpackage pack ->
-          let pack' = map_pack (Path.subst unscoped.map) copy pack in
-          Tpackage pack'
-      | _ -> copy_type_desc ?keep_names copy desc
-    in
-    let desc' =
-      match ty_expand with
-        Some abbr ->
-          let path = Path.subst unscoped.map abbr.abbr_path in
-          let args = List.map copy abbr.abbr_args in
-          let t' = new_scoped_ty ty_scope desc' in
-          Texpand (t', {abbr_path = path; abbr_args = args;
-                        abbr_level = !current_level})
-      | None ->
-          desc'
-    in
-    Transient_expr.set_stub_desc t desc';
-    t
+  let rec copy_rec unscoped ty =
+    match get_desc ty with
+      Tsubst (ty, _) -> ty
+    | desc ->
+      let level = get_level ty in
+      if level <> generic_level && partial = None && unscoped.closed ty then ty
+      else
+      (* We only forget types that are non generic and do not contain
+         free univars *)
+      let forget =
+        if level = generic_level then generic_level else
+        match partial with
+          None -> generic_level
+        | Some (free_univars, keep) ->
+            if not (is_Tpoly ty) && TypeSet.is_empty (free_univars ty)
+                && unscoped.closed ty
+            then if keep then level else !current_level
+            else generic_level
+      in
+      if forget <> generic_level then newty2 ~level:forget (Tvar None) else
+      (* Only allocate this closure once we know there is something to copy *)
+      let copy ty = copy_rec unscoped ty in
+      let ty_scope =
+        match scope with
+        | None -> get_scope ty
+        | Some scope -> Int.max scope (get_scope ty)
+      in
+      let ty_expand = get_abbrev ty in
+      let t = newstub ~scope:ty_scope in
+      For_copy.redirect_desc copy_scope ty (Tsubst (t, None));
+      let desc' =
+        match desc with
+        | Tconstr (p, tl, _) ->
+            let p = Path.subst unscoped.map p in
+            let abbrevs = proper_abbrevs tl !abbreviations in
+            begin match find_repr p !abbrevs with
+              Some ty when not (eq_type ty t) ->
+                Tlink ty
+            | _ ->
+            (*
+               One must allocate a new reference, so that abbrevia-
+               tions belonging to different branches of a type are
+               independent.
+               Moreover, a reference containing a [Mcons] must be
+               shared, so that the memorized expansion of an abbrevi-
+               ation can be released by changing the content of just
+               one reference.
+            *)
+                Tconstr (p, List.map copy tl,
+                         ref (match !(!abbreviations) with
+                                Mcons _ -> Mlink !abbreviations
+                              | abbrev  -> abbrev))
+            end
+        | Tvariant row ->
+            let more = row_more row in
+            let mored = get_desc more in
+            (* We must substitute in a subtle way *)
+            (* Tsubst takes a tuple containing the row var and the variant *)
+            begin match mored with
+              Tsubst (_, Some ty2) ->
+                (* This variant type has been already copied *)
+                (* Change the stub to avoid Tlink in the new type *)
+                For_copy.redirect_desc copy_scope ty (Tsubst (ty2, None));
+                Tlink ty2
+            | _ ->
+                (* If the row variable is not generic, we must keep it *)
+                let keep = get_level more <> generic_level && partial = None in
+                let more' =
+                  match mored with
+                    Tsubst (ty, None) -> ty
+                    (* TODO: is this case possible?
+                       possibly an interaction with (copy more) below? *)
+                  | Tconstr _ | Tnil ->
+                      copy more
+                  | Tvar _ | Tunivar _ ->
+                      if keep then more else newty mored
+                  |  _ -> assert false
+                in
+                let row =
+                  match get_desc more' with (* PR#6163 *)
+                    Tconstr (x,_,_) when not (is_fixed row) ->
+                      let Row {fields; more; closed; name} = row_repr row in
+                      create_row ~fields ~more ~closed ~name
+                        ~fixed:(Some (Reified x))
+                  | _ -> row
+                in
+                (* Open row if partial for pattern and contains Reither *)
+                let more', row =
+                  match partial with
+                    Some (free_univars, false) ->
+                      let not_reither (_, f) =
+                        match row_field_repr f with
+                          Reither _ -> false
+                        | _ -> true
+                      in
+                      let fields = row_fields row in
+                      if row_closed row && not (is_fixed row)
+                      && TypeSet.is_empty (free_univars ty)
+                      && not (List.for_all not_reither fields) then
+                        let more' = newvar () in
+                        (more',
+                         create_row ~fields:(List.filter not_reither fields)
+                           ~more:more' ~closed:false ~fixed:None ~name:None)
+                      else (more', row)
+                  | _ -> (more', row)
+                in
+                (* Register new type first for recursion *)
+                For_copy.redirect_desc copy_scope more
+                  (Tsubst(more', Some t));
+                (* Return a new copy *)
+                let row = subst_row_name_path unscoped.map row in
+                Tvariant (copy_row copy true row keep more')
+            end
+        | Tobject (ty1, _) when partial <> None ->
+            Tobject (copy ty1, ref None)
+        | Tobject (ty, {contents = Some (p, tl)}) ->
+            let p = Path.subst unscoped.map p in
+            Tobject (copy ty, ref (Some (p, List.map copy tl)))
+        | Tfunctor (lbl, us, pack, ty) ->
+            let pack' = map_pack (Path.subst unscoped.map) copy pack in
+            let us' = Ident.Unscoped.refresh us in
+            let ty' =
+              copy_rec (compute_new_closed us us' unscoped.map ty) ty
+            in
+            Tfunctor(lbl, us', pack', ty')
+        | Tpackage pack ->
+            let pack' = map_pack (Path.subst unscoped.map) copy pack in
+            Tpackage pack'
+        | _ -> copy_type_desc ?keep_names copy desc
+      in
+      let desc' =
+        match ty_expand with
+          Some abbr ->
+            let path = Path.subst unscoped.map abbr.abbr_path in
+            let args = List.map copy abbr.abbr_args in
+            let t' = new_scoped_ty ty_scope desc' in
+            Texpand (t', {abbr_path = path; abbr_args = args;
+                          abbr_level = !current_level})
+        | None ->
+            desc'
+      in
+      Transient_expr.set_stub_desc t desc';
+      t
+  in
+  copy_rec unscoped ty
 
 (**** Variants of instantiations ****)
 
