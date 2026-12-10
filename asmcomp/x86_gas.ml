@@ -22,10 +22,14 @@ let print_reg b f r =
   Buffer.add_char b '%';
   Buffer.add_string b (f r)
 
+let add_int b n = Buffer.add_string b (Int.to_string n)
+
 let opt_displ b displ =
   if displ = 0 then ()
-  else if displ > 0 then bprintf b "+%d" displ
-  else bprintf b "%d" displ
+  else begin
+    if displ > 0 then Buffer.add_char b '+';
+    add_int b displ
+  end
 
 let arg_mem b {arch; typ=_; idx; scale; base; sym; displ} =
   let string_of_register =
@@ -49,13 +53,16 @@ let arg_mem b {arch; typ=_; idx; scale; base; sym; displ} =
     end;
     if base != None || scale <> 1 then Buffer.add_char b ',';
     print_reg b string_of_register idx;
-    if scale <> 1 then bprintf b ",%s" (Int.to_string scale);
+    if scale <> 1 then begin
+      Buffer.add_char b ',';
+      add_int b scale
+    end;
     Buffer.add_char b ')'
   end
 
 let arg b = function
   | Sym x -> Buffer.add_char b '$'; Buffer.add_string b x
-  | Imm x -> bprintf b "$%Ld" x
+  | Imm x -> Buffer.add_char b '$'; Buffer.add_string b (Int64.to_string x)
   | Reg8L x -> print_reg b string_of_reg8l x
   | Reg8H x -> print_reg b string_of_reg8h x
   | Reg16 x -> print_reg b string_of_reg16 x
@@ -63,12 +70,15 @@ let arg b = function
   | Reg64 x -> print_reg b string_of_reg64 x
   | Regf x  -> print_reg b string_of_registerf x
   | Mem addr -> arg_mem b addr
-  | Mem64_RIP (_, s, displ) -> bprintf b "%s%a(%%rip)" s opt_displ displ
+  | Mem64_RIP (_, s, displ) ->
+      Buffer.add_string b s;
+      opt_displ b displ;
+      Buffer.add_string b "(%rip)"
 
 let rec cst b = function
   | ConstLabel _ | Const _ | ConstThis as c -> scst b c
-  | ConstAdd (c1, c2) -> bprintf b "%a + %a" scst c1 scst c2
-  | ConstSub (c1, c2) -> bprintf b "%a - %a" scst c1 scst c2
+  | ConstAdd (c1, c2) -> scst b c1; Buffer.add_string b " + "; scst b c2
+  | ConstSub (c1, c2) -> scst b c1; Buffer.add_string b " - "; scst b c2
 
 and scst b = function
   | ConstThis -> Buffer.add_string b "."
@@ -76,8 +86,18 @@ and scst b = function
   | Const n when n <= 0x7FFF_FFFFL && n >= -0x8000_0000L ->
       Buffer.add_string b (Int64.to_string n)
   | Const n -> bprintf b "0x%Lx" n
-  | ConstAdd (c1, c2) -> bprintf b "(%a + %a)" scst c1 scst c2
-  | ConstSub (c1, c2) -> bprintf b "(%a - %a)" scst c1 scst c2
+  | ConstAdd (c1, c2) ->
+      Buffer.add_char b '(';
+      scst b c1;
+      Buffer.add_string b " + ";
+      scst b c2;
+      Buffer.add_char b ')'
+  | ConstSub (c1, c2) ->
+      Buffer.add_char b '(';
+      scst b c1;
+      Buffer.add_string b " - ";
+      scst b c2;
+      Buffer.add_char b ')'
 
 let typeof = function
   | Mem {typ; _} | Mem64_RIP (typ, _, _) -> typ
@@ -98,20 +118,42 @@ let suf arg =
   | NONE -> ""
   | OWORD | NEAR | PROC -> assert false
 
-let i0 b s = bprintf b "\t%s" s
-let i1 b s x = bprintf b "\t%s\t%a" s arg x
-let i1_s b s x = bprintf b "\t%s%s\t%a" s (suf x) arg x
-let i2 b s x y = bprintf b "\t%s\t%a, %a" s arg x arg y
-let i2_s b s x y = bprintf b "\t%s%s\t%a, %a" s (suf y) arg x arg y
-let i2_ss b s x y = bprintf b "\t%s%s%s\t%a, %a" s (suf x) (suf y) arg x arg y
+let i0 b s =
+  Buffer.add_char b '\t';
+  Buffer.add_string b s
+
+let args1 b x =
+  Buffer.add_char b '\t';
+  arg b x
+
+let args2 b x y =
+  Buffer.add_char b '\t';
+  arg b x;
+  Buffer.add_string b ", ";
+  arg b y
+
+let i1 b s x = i0 b s; args1 b x
+let i1_s b s x = i0 b s; Buffer.add_string b (suf x); args1 b x
+let i2 b s x y = i0 b s; args2 b x y
+let i2_s b s x y = i0 b s; Buffer.add_string b (suf y); args2 b x y
+let i2_ss b s x y =
+  i0 b s;
+  Buffer.add_string b (suf x);
+  Buffer.add_string b (suf y);
+  args2 b x y
 
 let i1_call_jmp b s = function
   (* this is the encoding of jump labels: don't use * *)
   | Mem {arch=X86; idx=_;   scale=0; base=None; sym=Some _; _} as x ->
       i1 b s x
   | Reg32 _ | Reg64 _ | Mem _  | Mem64_RIP _ as x ->
-      bprintf b "\t%s\t*%a" s arg x
-  | Sym x -> bprintf b "\t%s\t%s" s x
+      i0 b s;
+      Buffer.add_string b "\t*";
+      arg b x
+  | Sym x ->
+      i0 b s;
+      Buffer.add_char b '\t';
+      Buffer.add_string b x
   | _ -> assert false
 
 let print_instr b = function
@@ -250,61 +292,97 @@ let print_instr b = function
 *)
 
 
+(* [directive b name] prints a tab followed by the name of a directive.
+   The following helpers also print its argument. *)
+let directive = i0
+
+let directive_string b name s =
+  directive b name;
+  Buffer.add_string b s
+
+let directive_int b name n =
+  directive b name;
+  add_int b n
+
+let directive_cst b name c =
+  directive b name;
+  cst b c
+
 let print_line b = function
   | Ins instr -> print_instr b instr
 
   | Align (_data,n) ->
       (* MacOSX assembler interprets the integer n as a 2^n alignment *)
       let n = if system = S_macosx then Misc.log2 n else n in
-      bprintf b "\t.align\t%d" n
-  | Byte n -> bprintf b "\t.byte\t%a" cst n
+      directive_int b ".align\t" n
+  | Byte n -> directive_cst b ".byte\t" n
   | Bytes s ->
       if system = S_solaris then buf_bytes_directive b ".byte" s
-      else bprintf b "\t.ascii\t\"%s\"" (string_of_string_literal s)
+      else begin
+        directive_string b ".ascii\t\"" (string_of_string_literal s);
+        Buffer.add_char b '"'
+      end
   | Comment s -> bprintf b "\t\t\t\t/* %s */" s
-  | Global s -> bprintf b "\t.globl\t%s" s;
-  | Long n -> bprintf b "\t.long\t%a" cst n
-  | NewLabel (s, _) -> bprintf b "%s:" s
-  | Quad n -> bprintf b "\t.quad\t%a" cst n
-  | Section ([".data" ], _, _) -> bprintf b "\t.data"
-  | Section ([".text" ], _, _) -> bprintf b "\t.text"
+  | Global s -> directive_string b ".globl\t" s
+  | Long n -> directive_cst b ".long\t" n
+  | NewLabel (s, _) -> Buffer.add_string b s; Buffer.add_char b ':'
+  | Quad n -> directive_cst b ".quad\t" n
+  | Section ([".data" ], _, _) -> directive b ".data"
+  | Section ([".text" ], _, _) -> directive b ".text"
   | Section (name, flags, args) ->
-      bprintf b "\t.section %s" (String.concat "," name);
+      directive_string b ".section " (String.concat "," name);
       begin match flags with
       | None -> ()
       | Some flags -> bprintf b ",%S" flags
       end;
       begin match args with
       | [] -> ()
-      | _ -> bprintf b ",%s" (String.concat "," args)
+      | _ ->
+          Buffer.add_char b ',';
+          Buffer.add_string b (String.concat "," args)
       end
   | Space n ->
-      if system = S_solaris then bprintf b "\t.zero\t%d" n
-      else bprintf b "\t.space\t%d" n
+      if system = S_solaris then directive_int b ".zero\t" n
+      else directive_int b ".space\t" n
   | Word n ->
-      if system = S_solaris then bprintf b "\t.value\t%a" cst n
-      else bprintf b "\t.word\t%a" cst n
+      if system = S_solaris then directive_cst b ".value\t" n
+      else directive_cst b ".word\t" n
 
   (* gas only *)
-  | Cfi_adjust_cfa_offset n -> bprintf b "\t.cfi_adjust_cfa_offset %d" n
-  | Cfi_endproc -> bprintf b "\t.cfi_endproc"
-  | Cfi_startproc -> bprintf b "\t.cfi_startproc"
-  | Cfi_remember_state -> bprintf b "\t.cfi_remember_state"
-  | Cfi_restore_state -> bprintf b "\t.cfi_restore_state"
-  | Cfi_def_cfa_register reg -> bprintf b "\t.cfi_def_cfa_register %%%s" reg
-  | Cfi_def_cfa_offset n -> bprintf b "\t.cfi_def_cfa_offset %d" n
+  | Cfi_adjust_cfa_offset n -> directive_int b ".cfi_adjust_cfa_offset " n
+  | Cfi_endproc -> directive b ".cfi_endproc"
+  | Cfi_startproc -> directive b ".cfi_startproc"
+  | Cfi_remember_state -> directive b ".cfi_remember_state"
+  | Cfi_restore_state -> directive b ".cfi_restore_state"
+  | Cfi_def_cfa_register reg ->
+      directive_string b ".cfi_def_cfa_register %" reg
+  | Cfi_def_cfa_offset n -> directive_int b ".cfi_def_cfa_offset " n
   | File (file_num, file_name) ->
       bprintf b "\t.file\t%d\t\"%s\""
         file_num (X86_proc.string_of_string_literal file_name)
-  | Indirect_symbol s -> bprintf b "\t.indirect_symbol %s" s
+  | Indirect_symbol s -> directive_string b ".indirect_symbol " s
   | Loc (file_num, line, col) ->
       (* PR#7726: Location.none uses column -1, breaks LLVM assembler *)
-      if col >= 0 then bprintf b "\t.loc\t%d\t%d\t%d" file_num line col
-      else bprintf b "\t.loc\t%d\t%d" file_num line
-  | Private_extern s -> bprintf b "\t.private_extern %s" s
-  | Set (arg1, arg2) -> bprintf b "\t.set %s, %a" arg1 cst arg2
-  | Size (s, c) -> bprintf b "\t.size %s,%a" s cst c
-  | Type (s, typ) -> bprintf b "\t.type %s,%s" s typ
+      directive_int b ".loc\t" file_num;
+      Buffer.add_char b '\t';
+      add_int b line;
+      if col >= 0 then begin
+        Buffer.add_char b '\t';
+        add_int b col
+      end
+  | Private_extern s -> directive_string b ".private_extern " s
+  | Set (arg1, arg2) ->
+      directive_string b ".set " arg1;
+      Buffer.add_string b ", ";
+      cst b arg2
+  | Size (s, c) ->
+      directive_string b ".size " s;
+      Buffer.add_char b ',';
+      cst b c
+  | Type (s, typ) ->
+      directive_string b ".type " s;
+      Buffer.add_char b ',';
+      Buffer.add_string b typ
 
   (* masm only *)
   | External _
