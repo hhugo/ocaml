@@ -126,6 +126,15 @@ Working version
   and objects.
   (Florian Angeletti, review by Alistair O'Brien and Gabriel Scherer)
 
+- #NNNNN: Load_path: build the tables of file names lazily, when a file is
+  first looked up, rather than when the load path is initialized. This speeds
+  up compiler invocations, which seldom need all the tables.
+  When a directory contains several files with the same normalized name (such
+  as `Foo.cmi` and `foo.cmi`), `Load_path.find_normalized` now returns the
+  same file whether the directory was given to `Load_path.init` or added
+  later with `Load_path.append_dir`.
+  (Hugo Heuzard)
+
 ### Build system:
 
 - #10837: Build native-code compilers on FreeBSD/powerpc64le and
