@@ -1,0 +1,6 @@
+initial, after a lookup: same file
+appended: same file
+appended after a lookup: same file
+prepended: same file
+prepended after a lookup: same file
+after the removal of another directory: same file

@@ -61,6 +61,11 @@ end
    up by their exact name or by their normalized name. Files whose name
    cannot be normalized are left out.
 
+   A name is resolved to the first directory that has a file for it. When
+   several files of that directory have the same normalized name, the last
+   one, in the order of [Dir.files], is chosen. The mapping thus only
+   depends on the list of directories, not on how the list was built.
+
    The list of directories can only be changed through this interface,
    which keeps the mapping in sync with it. *)
 module Registry : sig
@@ -96,7 +101,11 @@ end = struct
       exact = s_table STbl.create 42;
       normalized = s_table STbl.create 42 }
 
-  let add_files ~shadow t dir =
+  (* Add [files], which are files of [dir]. With [~shadow:true], they
+     replace the files already there, and the last of several files with
+     the same name is kept. With [~shadow:false], the files already there
+     are kept, and so is the first of several files with the same name. *)
+  let add_files ~shadow t dir files =
     let set tbl key fn =
       if shadow || not (STbl.mem tbl key) then STbl.replace tbl key fn
     in
@@ -106,7 +115,7 @@ end = struct
             set !(t.exact) base fn;
             set !(t.normalized) normalized_base fn)
           (Misc.normalized_unit_filename base))
-      dir.Dir.files
+      files
 
   let dirs t = List.rev !(t.rev_dirs)
 
@@ -117,16 +126,19 @@ end = struct
     (* Since we are starting from empty tables, we can avoid checking
        whether a name is already there simply by adding the directories in
        increasing order of precedence. *)
-    List.iter (add_files ~shadow:true t) !(t.rev_dirs)
+    List.iter (fun dir -> add_files ~shadow:true t dir dir.Dir.files)
+      !(t.rev_dirs)
 
   let prepend t dir =
-    add_files ~shadow:true t dir;
+    add_files ~shadow:true t dir dir.Dir.files;
     t.rev_dirs := !(t.rev_dirs) @ [dir]
 
   (* We only add a name if it is not already there, in order to enforce
-     left-to-right precedence. *)
+     left-to-right precedence. The files are added in reverse order so
+     that, as in the other cases, the last of several files of [dir] with
+     the same name is kept. *)
   let append t dir =
-    add_files ~shadow:false t dir;
+    add_files ~shadow:false t dir (List.rev dir.Dir.files);
     t.rev_dirs := dir :: !(t.rev_dirs)
 
   let find t fn = STbl.find !(t.exact) fn
