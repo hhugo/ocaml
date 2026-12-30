@@ -16,15 +16,6 @@ open Local_store
 
 module STbl = Misc.Stdlib.String.Tbl
 
-(* Mapping from basenames to full filenames *)
-type registry = string STbl.t
-
-let visible_files : registry ref = s_table STbl.create 42
-let visible_files_uncap : registry ref = s_table STbl.create 42
-
-let hidden_files : registry ref = s_table STbl.create 42
-let hidden_files_uncap : registry ref = s_table STbl.create 42
-
 module Dir = struct
   type t = {
     path : string;
@@ -65,121 +56,150 @@ module Dir = struct
     { path; files = Array.to_list (readdir_compat path); hidden }
 end
 
+(* A registry holds a list of directories, in order of precedence, and
+   maps the basenames of their files to full filenames. Files can be looked
+   up by their exact name or by their normalized name. Files whose name
+   cannot be normalized are left out.
+
+   The list of directories can only be changed through this interface,
+   which keeps the mapping in sync with it. *)
+module Registry : sig
+  type t
+
+  val create : unit -> t
+
+  (* The directories, the first one taking precedence. *)
+  val dirs : t -> Dir.t list
+  val set_dirs : t -> Dir.t list -> unit
+
+  (* [prepend t dir] adds [dir] in front of the directories: it takes
+     precedence over the others. *)
+  val prepend : t -> Dir.t -> unit
+
+  (* [append t dir] adds [dir] behind the directories: the others take
+     precedence over it. *)
+  val append : t -> Dir.t -> unit
+
+  (* Both functions raise [Not_found]. [find_normalized] expects a
+     normalized name. *)
+  val find : t -> string -> string
+  val find_normalized : t -> string -> string
+end = struct
+  type t = {
+    rev_dirs : Dir.t list ref; (* in increasing order of precedence *)
+    exact : string STbl.t ref;
+    normalized : string STbl.t ref;
+  }
+
+  let create () =
+    { rev_dirs = s_ref [];
+      exact = s_table STbl.create 42;
+      normalized = s_table STbl.create 42 }
+
+  let add_files ~shadow t dir =
+    let set tbl key fn =
+      if shadow || not (STbl.mem tbl key) then STbl.replace tbl key fn
+    in
+    List.iter (fun base ->
+        Result.iter (fun normalized_base ->
+            let fn = Filename.concat dir.Dir.path base in
+            set !(t.exact) base fn;
+            set !(t.normalized) normalized_base fn)
+          (Misc.normalized_unit_filename base))
+      dir.Dir.files
+
+  let dirs t = List.rev !(t.rev_dirs)
+
+  let set_dirs t dirs =
+    t.rev_dirs := List.rev dirs;
+    STbl.clear !(t.exact);
+    STbl.clear !(t.normalized);
+    (* Since we are starting from empty tables, we can avoid checking
+       whether a name is already there simply by adding the directories in
+       increasing order of precedence. *)
+    List.iter (add_files ~shadow:true t) !(t.rev_dirs)
+
+  let prepend t dir =
+    add_files ~shadow:true t dir;
+    t.rev_dirs := !(t.rev_dirs) @ [dir]
+
+  (* We only add a name if it is not already there, in order to enforce
+     left-to-right precedence. *)
+  let append t dir =
+    add_files ~shadow:false t dir;
+    t.rev_dirs := dir :: !(t.rev_dirs)
+
+  let find t fn = STbl.find !(t.exact) fn
+  let find_normalized t fn = STbl.find !(t.normalized) fn
+end
+
+let visible_registry = Registry.create ()
+let hidden_registry = Registry.create ()
+
+let registry dir =
+  if dir.Dir.hidden then hidden_registry else visible_registry
+
 type auto_include_callback =
   (Dir.t -> string -> string option) -> string -> string
 
-let visible_dirs = s_ref []
-let hidden_dirs = s_ref []
 let no_auto_include _ _ = raise Not_found
 let auto_include_callback = ref no_auto_include
 
 let reset () =
   assert (not Config.merlin || Local_store.is_bound ());
-  STbl.clear !hidden_files;
-  STbl.clear !hidden_files_uncap;
-  STbl.clear !visible_files;
-  STbl.clear !visible_files_uncap;
-  hidden_dirs := [];
-  visible_dirs := [];
+  Registry.set_dirs hidden_registry [];
+  Registry.set_dirs visible_registry [];
   auto_include_callback := no_auto_include
 
-let get_visible () = List.rev !visible_dirs
+let get_visible () = Registry.dirs visible_registry
 
-let get_path_list () =
-  Misc.rev_map_end Dir.path !visible_dirs (List.rev_map Dir.path !hidden_dirs)
+let get_visible_path_list () =
+  List.map Dir.path (Registry.dirs visible_registry)
+let get_hidden_path_list () =
+  List.map Dir.path (Registry.dirs hidden_registry)
+
+let get_path_list () = get_visible_path_list () @ get_hidden_path_list ()
 
 type paths =
   { visible : string list;
     hidden : string list }
 
 let get_paths () =
-  { visible = List.rev_map Dir.path !visible_dirs;
-    hidden = List.rev_map Dir.path !hidden_dirs }
-
-let get_visible_path_list () = List.rev_map Dir.path !visible_dirs
-let get_hidden_path_list () = List.rev_map Dir.path !hidden_dirs
-
-(* Optimized version of [add] below, for use in [init] and [remove_dir]: since
-   we are starting from an empty cache, we can avoid checking whether a unit
-   name already exists in the cache simply by adding entries in reverse
-   order. *)
-let prepend_add dir =
-  List.iter (fun base ->
-      Result.iter (fun filename ->
-          let fn = Filename.concat dir.Dir.path base in
-          if dir.Dir.hidden then begin
-            STbl.replace !hidden_files base fn;
-            STbl.replace !hidden_files_uncap filename fn
-          end else begin
-            STbl.replace !visible_files base fn;
-            STbl.replace !visible_files_uncap filename fn
-          end)
-        (Misc.normalized_unit_filename base)
-    ) dir.Dir.files
+  { visible = get_visible_path_list ();
+    hidden = get_hidden_path_list () }
 
 let init ~auto_include ~visible ~hidden =
   reset ();
-  visible_dirs := List.rev_map (Dir.create ~hidden:false) visible;
-  hidden_dirs := List.rev_map (Dir.create ~hidden:true) hidden;
-  List.iter prepend_add !hidden_dirs;
-  List.iter prepend_add !visible_dirs;
+  Registry.set_dirs visible_registry
+    (List.map (Dir.create ~hidden:false) visible);
+  Registry.set_dirs hidden_registry
+    (List.map (Dir.create ~hidden:true) hidden);
   auto_include_callback := auto_include
 
 let remove_dir dir =
   assert (not Config.merlin || Local_store.is_bound ());
-  let visible = List.filter (fun d -> Dir.path d <> dir) !visible_dirs in
-  let hidden = List.filter (fun d -> Dir.path d <> dir) !hidden_dirs in
-  if    List.compare_lengths visible !visible_dirs <> 0
-     || List.compare_lengths hidden !hidden_dirs <> 0 then begin
-    let saved_auto_include = !auto_include_callback in
-    reset ();
-    visible_dirs := visible;
-    hidden_dirs := hidden;
-    List.iter prepend_add hidden;
-    List.iter prepend_add visible;
-    auto_include_callback := saved_auto_include
-  end
+  let remove registry =
+    let dirs = Registry.dirs registry in
+    let remaining = List.filter (fun d -> Dir.path d <> dir) dirs in
+    if List.compare_lengths remaining dirs <> 0 then
+      Registry.set_dirs registry remaining
+  in
+  remove visible_registry;
+  remove hidden_registry
 
-(* General purpose version of function to add a new entry to load path: We only
-   add a basename to the cache if it is not already present, in order to enforce
-   left-to-right precedence. *)
+(* Add the directory at the end of the load path. *)
 let add (dir : Dir.t) =
   assert (not Config.merlin || Local_store.is_bound ());
-  let update base fn visible_files hidden_files =
-    if dir.hidden then begin
-      if not (STbl.mem !hidden_files base) then
-        STbl.replace !hidden_files base fn
-    end else if not (STbl.mem !visible_files base) then
-      STbl.replace !visible_files base fn
-  in
-  List.iter
-    (fun base ->
-       Result.iter (fun ubase ->
-           let fn = Filename.concat dir.Dir.path base in
-           update base fn visible_files hidden_files;
-           update ubase fn visible_files_uncap hidden_files_uncap
-         )
-         (Misc.normalized_unit_filename base)
-    )
-    dir.files;
-  if dir.hidden then
-    hidden_dirs := dir :: !hidden_dirs
-  else
-    visible_dirs := dir :: !visible_dirs
+  Registry.append (registry dir) dir
 
 let append_dir = add
 
 let add_dir ~hidden dir = add (Dir.create ~hidden dir)
 
-(* Add the directory at the start of load path - so basenames are
-   unconditionally added. *)
+(* Add the directory at the start of the load path. *)
 let prepend_dir (dir : Dir.t) =
   assert (not Config.merlin || Local_store.is_bound ());
-  prepend_add dir;
-  if dir.hidden then
-    hidden_dirs := !hidden_dirs @ [dir]
-  else
-    visible_dirs := !visible_dirs @ [dir]
+  Registry.prepend (registry dir) dir
 
 let is_basename fn = Filename.basename fn = fn
 
@@ -207,15 +227,15 @@ let auto_include_otherlibs =
 
 type visibility = Visible | Hidden
 
-let find_file_in_cache fn visible_files hidden_files =
-  try (STbl.find !visible_files fn, Visible) with
-  | Not_found -> (STbl.find !hidden_files fn, Hidden)
+let find_file_in_cache find fn =
+  try (find visible_registry fn, Visible) with
+  | Not_found -> (find hidden_registry fn, Hidden)
 
 let find fn =
   assert (not Config.merlin || Local_store.is_bound ());
   try
     if is_basename fn && not !Sys.interactive then
-      fst (find_file_in_cache fn visible_files hidden_files)
+      fst (find_file_in_cache Registry.find fn)
     else
       Misc.find_in_path (get_path_list ()) fn
   with Not_found ->
@@ -228,8 +248,7 @@ let find_normalized_with_visibility fn =
   | Ok fn_uncap ->
   try
     if is_basename fn && not !Sys.interactive then
-      find_file_in_cache fn_uncap
-        visible_files_uncap hidden_files_uncap
+      find_file_in_cache Registry.find_normalized fn_uncap
     else
       try
         (Misc.find_in_path_normalized (get_visible_path_list ()) fn, Visible)
