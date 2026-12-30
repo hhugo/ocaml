@@ -67,7 +67,12 @@ end
    depends on the list of directories, not on how the list was built.
 
    The list of directories can only be changed through this interface,
-   which keeps the mapping in sync with it. *)
+   which keeps the mapping in sync with it.
+
+   The directories are read when they are given to the registry, but the
+   mapping is only built by the first lookup that needs it: most compiler
+   invocations never look a file up by its exact name, and many never look
+   into the hidden directories. *)
 module Registry : sig
   type t
 
@@ -90,47 +95,78 @@ module Registry : sig
   val find : t -> string -> string
   val find_normalized : t -> string -> string
 end = struct
+  (* A table is [None] until a lookup needs it.
+
+     Invariant: a table that has been built is equal to the one [build]
+     would give for [rev_dirs]. *)
+  type table = string STbl.t option ref
+
   type t = {
     rev_dirs : Dir.t list ref; (* in increasing order of precedence *)
-    exact : string STbl.t ref;
-    normalized : string STbl.t ref;
+    exact : table;
+    normalized : table;
   }
 
   let create () =
-    { rev_dirs = s_ref [];
-      exact = s_table STbl.create 42;
-      normalized = s_table STbl.create 42 }
+    { rev_dirs = s_ref []; exact = s_ref None; normalized = s_ref None }
+
+  let key ~normalized base =
+    match Misc.normalized_unit_filename base with
+    | Error _ -> None
+    | Ok normalized_base -> Some (if normalized then normalized_base else base)
 
   (* Add [files], which are files of [dir]. With [~shadow:true], they
      replace the files already there, and the last of several files with
      the same name is kept. With [~shadow:false], the files already there
      are kept, and so is the first of several files with the same name. *)
-  let add_files ~shadow t dir files =
-    let set tbl key fn =
-      if shadow || not (STbl.mem tbl key) then STbl.replace tbl key fn
-    in
+  let add_files ~normalized ~shadow tbl dir files =
     List.iter (fun base ->
-        Result.iter (fun normalized_base ->
-            let fn = Filename.concat dir.Dir.path base in
-            set !(t.exact) base fn;
-            set !(t.normalized) normalized_base fn)
-          (Misc.normalized_unit_filename base))
+        match key ~normalized base with
+        | None -> ()
+        | Some key ->
+            if shadow || not (STbl.mem tbl key) then
+              STbl.replace tbl key (Filename.concat dir.Dir.path base))
       files
+
+  let build ~normalized t =
+    let size =
+      List.fold_left (fun n dir -> n + List.length dir.Dir.files)
+        0 !(t.rev_dirs)
+    in
+    let tbl = STbl.create size in
+    (* Since we are starting from an empty table, we can avoid checking
+       whether a name is already there simply by adding the directories in
+       increasing order of precedence. *)
+    List.iter
+      (fun dir -> add_files ~normalized ~shadow:true tbl dir dir.Dir.files)
+      !(t.rev_dirs);
+    tbl
+
+  let force ~normalized t table =
+    match !table with
+    | Some tbl -> tbl
+    | None ->
+        let tbl = build ~normalized t in
+        table := Some tbl;
+        tbl
+
+  (* The tables that are not built yet are left alone: they will be built
+     from the updated list of directories. *)
+  let update ~shadow t dir files =
+    Option.iter (fun tbl -> add_files ~normalized:false ~shadow tbl dir files)
+      !(t.exact);
+    Option.iter (fun tbl -> add_files ~normalized:true ~shadow tbl dir files)
+      !(t.normalized)
 
   let dirs t = List.rev !(t.rev_dirs)
 
   let set_dirs t dirs =
     t.rev_dirs := List.rev dirs;
-    STbl.clear !(t.exact);
-    STbl.clear !(t.normalized);
-    (* Since we are starting from empty tables, we can avoid checking
-       whether a name is already there simply by adding the directories in
-       increasing order of precedence. *)
-    List.iter (fun dir -> add_files ~shadow:true t dir dir.Dir.files)
-      !(t.rev_dirs)
+    t.exact := None;
+    t.normalized := None
 
   let prepend t dir =
-    add_files ~shadow:true t dir dir.Dir.files;
+    update ~shadow:true t dir dir.Dir.files;
     t.rev_dirs := !(t.rev_dirs) @ [dir]
 
   (* We only add a name if it is not already there, in order to enforce
@@ -138,11 +174,13 @@ end = struct
      that, as in the other cases, the last of several files of [dir] with
      the same name is kept. *)
   let append t dir =
-    add_files ~shadow:false t dir (List.rev dir.Dir.files);
+    update ~shadow:false t dir (List.rev dir.Dir.files);
     t.rev_dirs := dir :: !(t.rev_dirs)
 
-  let find t fn = STbl.find !(t.exact) fn
-  let find_normalized t fn = STbl.find !(t.normalized) fn
+  let find t fn = STbl.find (force ~normalized:false t t.exact) fn
+
+  let find_normalized t fn =
+    STbl.find (force ~normalized:true t t.normalized) fn
 end
 
 let visible_registry = Registry.create ()
